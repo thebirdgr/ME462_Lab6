@@ -1,0 +1,255 @@
+function run_observer_sweeps()
+  model = 'Extended_Kalman_Filter_Simulink_Example_students';  % your .slx
+  load_system(model);
+
+  % ----------- Design the sweep -----------
+  cfg.sigma_v = [0.01 0.05 0.10];
+  cfg.sigma_w = [0    1e-4 1e-3];
+  cfg.Q = {diag([1e-4,1e-3])};           % can add more
+  cfg.R = {1e-3, 5e-3};                  % can add more
+  cfg.seeds = 1:10;                      % Monte Carlo
+  Ts = 0.01;
+  Tstop = 10;
+
+  % ----------- Build SimulationInput array -----------
+  S = Simulink.SimulationInput.empty;
+  k = 0;
+  for sv = cfg.sigma_v
+    for sw = cfg.sigma_w
+      for iQ = 1:numel(cfg.Q)
+        for iR = 1:numel(cfg.R)
+          for seed = cfg.seeds
+            k = k+1;
+            s = Simulink.SimulationInput(model);
+            s = s.setVariable('sigma_v', sv);
+            s = s.setVariable('sigma_w', sw);
+            s = s.setVariable('Q', cfg.Q{iQ});
+            s = s.setVariable('R', cfg.R{iR});
+            s = s.setVariable('Ts', Ts);
+            s = s.setVariable('rngSeed', seed);
+            s = s.setModelParameter('StopTime', num2str(Tstop));
+            s = s.setModelParameter('SimscapeUseOperatingPoints','off');
+            s = s.setModelParameter('FastRestart','on');
+            s = s.setPostSimFcn(@post_metrics);
+            s = s.setUserString(sprintf('sv=%.3f_sw=%.1e_Q%d_R%d_seed=%d', ...
+                      sv, sw, iQ, iR, seed));
+            S(k) = s;
+          end
+        end
+      end
+    end
+  end
+
+  % ----------- Run in parallel -----------
+  if isempty(gcp('nocreate')), parpool; end
+  Results = parsim(S, 'UseFastRestart','on', 'ShowProgress','on');
+
+  % ----------- Collect and save -----------
+  rows = table();   % robust: start as empty table
+  for r = 1:numel(Results)
+    if ~isempty(Results(r)) && isprop(Results(r),'postMetrics')
+      M = Results(r).postMetrics;        % struct from post_metrics
+    else
+      % fallback if set() form only
+      M = Results(r).get('postMetrics');
+    end
+    if ~isempty(M)
+      rows = [rows; struct2table(M)]; %#ok<AGROW>
+    end
+  end
+  outdir = fullfile(pwd,'observer_results'); if ~exist(outdir,'dir'), mkdir(outdir); end
+  writetable(rows, fullfile(outdir,'summary.csv'));
+
+  % Quick plots
+  plot_rmse(rows, outdir);
+  disp('Done. See observer_results/summary.csv and figures.');
+end
+
+
+% ---------- Post-sim metric callback ----------
+function simOut = post_metrics(simOut)
+  try
+    L = simOut.logsout;
+
+    th    = L.get('theta_true').Values;    th    = resample(th, th.Time);
+    thKF  = L.get('theta_hat_KF').Values;  thKF  = resample(thKF, th.Time);
+    thEK  = L.get('theta_hat_EKF').Values; thEK  = resample(thEK, th.Time);
+    thUK  = L.get('theta_hat_UKF').Values; thUK  = resample(thUK, th.Time);
+
+    eKF = thKF.Data - th.Data;
+    eEK = thEK.Data - th.Data;
+    eUK = thUK.Data - th.Data;
+
+    eps = 0.05; dwell = 1.0; t = th.Time;
+
+    % Parse useful fields from the tag for plotting later
+    tagstr = string(simOut.SimulationMetadata.UserString);
+    % attempt to extract sv/sw/Q/R/seed (kept in 'tag' too)
+    tokens = regexp(tagstr, 'sv=([0-9.]+)_sw=([0-9.eE+-]+)_Q(\d+)_R(\d+)_seed=(\d+)', 'tokens', 'once');
+
+    M = struct();
+    M.tag       = char(tagstr);      % keep as char; we'll normalize later
+    M.rmse_KF   = sqrt(mean(eKF.^2,  'omitnan'));
+    M.rmse_EKF  = sqrt(mean(eEK.^2,  'omitnan'));
+    M.rmse_UKF  = sqrt(mean(eUK.^2,  'omitnan'));
+    M.settle_KF = settle_time(t,eKF,eps,dwell);
+    M.settle_EKF= settle_time(t,eEK,eps,dwell);
+    M.settle_UKF= settle_time(t,eUK,eps,dwell);
+    M.peak_KF   = max(abs(eKF),[],'omitnan');
+    M.peak_EKF  = max(abs(eEK),[],'omitnan');
+    M.peak_UKF  = max(abs(eUK),[],'omitnan');
+
+    % decoded parameters (optional columns)
+    if ~isempty(tokens)
+      M.sigma_v = str2double(tokens{1});
+      M.sigma_w = str2double(tokens{2});
+      M.iQ      = str2double(tokens{3});
+      M.iR      = str2double(tokens{4});
+      M.seed    = str2double(tokens{5});
+    else
+      [M.sigma_v, M.sigma_w, M.iQ, M.iR, M.seed] = deal(NaN);
+    end
+
+    % Optional attenuation:
+    try
+      y = L.get('meas_theta').Values;
+      y  = resample(y, t);
+      v  = y.Data - th.Data;
+      varv = var(v, 'omitnan');
+      M.atten_KF  = 10*log10(varv/var(eKF,'omitnan'));
+      M.atten_EKF = 10*log10(varv/var(eEK,'omitnan'));
+      M.atten_UKF = 10*log10(varv/var(eUK,'omitnan'));
+    catch
+      [M.atten_KF, M.atten_EKF, M.atten_UKF] = deal(NaN);
+    end
+
+  catch ME
+    % If anything failed (missing logs, etc.), still return a marker struct
+    tagstr = string(simOut.SimulationMetadata.UserString);
+    M = struct('tag', char(tagstr), ...
+               'rmse_KF', NaN, 'rmse_EKF', NaN, 'rmse_UKF', NaN, ...
+               'settle_KF', NaN, 'settle_EKF', NaN, 'settle_UKF', NaN, ...
+               'peak_KF', NaN, 'peak_EKF', NaN, 'peak_UKF', NaN, ...
+               'sigma_v', NaN, 'sigma_w', NaN, 'iQ', NaN, 'iR', NaN, 'seed', NaN, ...
+               'atten_KF', NaN, 'atten_EKF', NaN, 'atten_UKF', NaN, ...
+               'error', ME.message);
+  end
+
+  % Attach in both ways that parsim users commonly access:
+  simOut = simOut.set('postMetrics', M);
+  simOut.postMetrics = M;
+end
+
+
+% ---------- Helpers ----------
+function ts = settle_time(t,e,eps,dwell)
+  inband = abs(e) < eps;
+  ts = NaN;
+  % find first time from which it stays within band for 'dwell' seconds
+  N = numel(t);
+  for k = 1:N
+    if inband(k)
+      t_end = t(k) + dwell;
+      if t_end > t(end), break; end
+      if all(inband(k : find(t>=t_end,1)))
+        ts = t(k); break;
+      end
+    end
+  end
+end
+
+
+function plot_rmse(rows, outdir)
+  % Robust plotting with groupsummary
+  % Accepts table/struct/cell; guarantees 'tag' exists and is categorical;
+  % guarantees numeric rmse_* columns.
+
+  % ---- Normalize to table ----
+  if istable(rows)
+      T = rows;
+  elseif isstruct(rows)
+      T = struct2table(rows);
+  elseif iscell(rows)
+      T = cell2table(rows);
+      if isempty(T.Properties.VariableNames)
+          T.Properties.VariableNames = matlab.lang.makeUniqueStrings("Var"+(1:width(T)));
+      end
+  else
+      error('plot_rmse: unsupported input of type %s', class(rows));
+  end
+
+  % ---- Ensure 'tag' exists and is categorical ----
+  vn = T.Properties.VariableNames;
+  if ~ismember('tag', vn)
+      % try some fallbacks
+      alts = {'Tag','label','group','Group','name','Name','exp','experiment','Experiment','id','ID'};
+      hit = alts(ismember(alts, vn));
+      if ~isempty(hit)
+          T.tag = string(T.(hit{1}));
+      else
+          T.tag = repmat("all", height(T), 1);
+      end
+  else
+      T.tag = string(T.tag);
+  end
+  T.tag = categorical(T.tag);
+
+  % ---- Ensure numeric RMSE columns ----
+  T.rmse_KF  = ensure_numeric(T, {'rmse_KF','rmse_kf','KF_RMSE','kf_rmse','rmseKF','KF_rmse'});
+  T.rmse_EKF = ensure_numeric(T, {'rmse_EKF','rmse_ekf','EKF_RMSE','ekf_rmse','rmseEKF','EKF_rmse'});
+  T.rmse_UKF = ensure_numeric(T, {'rmse_UKF','rmse_ukf','UKF_RMSE','ukf_rmse','rmseUKF','UKF_rmse'});
+
+  % ---- Group means (this is where your error occurred) ----
+  G = groupsummary(T, 'tag', 'mean', {'rmse_KF','rmse_EKF','rmse_UKF'});
+
+  % ---- Plot overall and grouped ----
+  if ~exist(outdir,'dir'); mkdir(outdir); end
+
+  % Overall means
+  mKF = mean(T.rmse_KF,  'omitnan');
+  mEK = mean(T.rmse_EKF, 'omitnan');
+  mUK = mean(T.rmse_UKF, 'omitnan');
+  f1 = figure('Color','w'); bar([mKF mEK mUK]); xticklabels({'KF','EKF','UKF'});
+  title('Overall RMSE across scenarios'); ylabel('RMSE');
+  saveas(f1, fullfile(outdir,'rmse_overall.png')); close(f1);
+
+  % Grouped means (by tag)
+  f2 = figure('Color','w');
+  X = categorical(string(G.tag));
+  Y = table2array(G(:, {'mean_rmse_KF','mean_rmse_EKF','mean_rmse_UKF'}));
+  bar(X, Y, 'grouped'); grid on; box on;
+  xlabel('Tag'); ylabel('RMSE'); legend({'rmse_KF','rmse_EKF','rmse_UKF'}, 'Location','best');
+  title('Mean RMSE by Tag');
+  saveas(f2, fullfile(outdir,'rmse_by_tag.png')); close(f2);
+
+  % Save grouped table too
+  writetable(G, fullfile(outdir,'rmse_group_means.csv'));
+end
+
+
+% ---- local helper for plot_rmse ----
+function col = ensure_numeric(T, aliases)
+  vn = T.Properties.VariableNames;
+  name = '';
+  for k = 1:numel(aliases)
+      if ismember(aliases{k}, vn)
+          name = aliases{k}; break;
+      end
+  end
+  if isempty(name)
+      col = NaN(height(T),1);
+      return;
+  end
+  x = T.(name);
+  if iscell(x); x = string(x); end
+  if isstring(x) || ischar(x) || iscategorical(x)
+      x = str2double(string(x));
+  end
+  try
+      x = double(x);
+  catch
+      x = NaN(height(T),1);
+  end
+  x(~isfinite(x)) = NaN;
+  col = x;
+end
